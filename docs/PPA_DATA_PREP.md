@@ -172,7 +172,7 @@ The primary sheet. Multiple tabs, all read by the pipeline.
 - **Used by:** `ProductInfo.get_weight` (per-variant weight)
 - **Location:** a **fixed Collection path**, set in `ProductInfo.__init__`:
   ```
-  /Users/woodenship/Library/CloudStorage/GoogleDrive-web@pt-infashion.com/Shared drives/PTIF SERVER/Collection/<season>/IM/<season_code> IM MASTER.xlsx
+  ~/Library/CloudStorage/GoogleDrive-web@pt-infashion.com/Shared drives/PTIF SERVER/Collection/<season>/IM/<season_code> IM MASTER.xlsx
   ```
   e.g. `…/Collection/26 Spring/IM/S26 IM MASTER.xlsx`. (The older `Copy of <season_code> IM MASTER.xlsx` in the project root is commented out.)
 - **Header row:** `config/varia.py` → `IM_header` (pandas `header=`)

@@ -178,7 +178,7 @@ class ProductInfo:
         #           downloads the workbook there before this file is read.
         base = os.getenv(
             "IM_COLLECTION_BASE",
-            "/Users/woodenship/Library/CloudStorage/GoogleDrive-web@pt-infashion.com/Shared drives/PTIF SERVER/Collection",
+            os.path.expanduser("~/Library/CloudStorage/GoogleDrive-web@pt-infashion.com/Shared drives/PTIF SERVER/Collection"),
         )
         return f"{base}/{season_year}/IM/{season_code} IM MASTER.xlsx"
 
