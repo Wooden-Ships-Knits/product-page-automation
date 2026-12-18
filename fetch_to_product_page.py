@@ -45,16 +45,34 @@ def _number(value):
     return n if n > 0 else None
 
 
-def _master_table(season_code):
-    """The whole season tab as a DataFrame (read once per run)."""
-    if season_code in _MD_TABLE_CACHE:
-        return _MD_TABLE_CACHE[season_code]
+def _norm(text):
+    """Key used to match style / color names: trimmed, single spaces, casefolded."""
+    return " ".join(str(text).split()).casefold()
 
+
+def _code_season(code):
+    """Season number in an IM code: 'K57Y2W106' / 'PK57YP5W690' -> 57, else None."""
+    code = str(code).strip().upper()
+    digits = code[2:4] if code.startswith("PK") else code[1:3] if code.startswith("K") else ""
+    return int(digits) if digits.isdigit() else None
+
+
+def _master_table(season_code):
+    """The whole season tab as a DataFrame.
+
+    Parsed once per sheet read: the cache is keyed on the values list setup
+    returns, so when the web app clears setup's sheet cache before a build, the
+    next call re-reads the sheet and re-parses it instead of serving stale data.
+    """
     values = setup._get_sheet_values(
         sheet_id=os.getenv("MASTER_DATA_ID"),
         worksheet_name=season_code,
         use_all_values=True,
     )
+    cached = _MD_TABLE_CACHE.get(season_code)
+    if cached is not None and cached[0] is values:
+        return cached[1]
+
     # The column-name row is the one holding DESCRIPTION and COLOR (row 2 today);
     # the group row sits right above it.
     for h, row in enumerate(values[:20]):
@@ -85,7 +103,7 @@ def _master_table(season_code):
     rows = [[str(pad(r)[i]).strip() for i in keep] for r in values[h + 1:]]
     df = pd.DataFrame(rows, columns=columns)
     df = df[df[_md_col(df, "DESCRIPTION")] != ""].reset_index(drop=True)
-    _MD_TABLE_CACHE[season_code] = df
+    _MD_TABLE_CACHE[season_code] = (values, df)
     return df
 
 
@@ -158,18 +176,28 @@ class ProductInfo:
 
         return title_page, sale_title_page, sale_desc, thread_comp
 
+    def _current_season_first(self, df):
+        """A style/color can sit on several rows with different IM codes (sample vs
+        production, or a code from an older season). Put the rows whose code is
+        this tab's season (F26 -> K57/PK57) first, so every `.iloc[0]` takes those."""
+        if df.empty:
+            return df
+        season = int(self.cat_code[1:])
+        other = df[_md_col(df, "CODE")].map(_code_season) != season
+        return df.iloc[other.argsort(kind="stable")]
+
     def _master_data(self):
-        """Master-data rows for this style + color (exact, case-insensitive)."""
+        """Master-data rows for this style + color (case/whitespace-insensitive)."""
         df = _master_table(self.season_code)
         desc, color = _md_col(df, "DESCRIPTION"), _md_col(df, "COLOR")
-        return df[(df[desc].str.casefold() == self.style.strip().casefold()) &
-                  (df[color].str.casefold() == self.color.strip().casefold())]
+        hit = (df[desc].map(_norm) == _norm(self.style)) & (df[color].map(_norm) == _norm(self.color))
+        return self._current_season_first(df[hit])
 
     def _master_data_wo_color(self):
         """Master-data rows for this style, any color."""
         df = _master_table(self.season_code)
         desc = _md_col(df, "DESCRIPTION")
-        return df[df[desc].str.casefold() == self.style.strip().casefold()]
+        return self._current_season_first(df[df[desc].map(_norm) == _norm(self.style)])
 
     def _style_rows(self):
         """This color's master-data row(s); falls back to the style's other colors
@@ -326,14 +354,36 @@ class ProductInfo:
         df = pd.DataFrame(values[5:], columns=values[4]) ### need to inform PPIC we should change the header row
         barcodes, skus = [], []
         cat = self.get_cat_code()   # K##/PK## from master data 'FROM IM | CODE'
+        style_rows = df[df["Style"].map(_norm) == _norm(self.style)]
         for c in self.colors:
-            dfp= df[
-                (df["Style"].str.casefold() == self.style.casefold()) &
-                (df["Color"].str.contains(c, case=False, na=False))## need an adjustment for this when we
-            ]
-            # Filter to this style's category by the master-data K##/PK## prefix
-            # (source of truth for K vs PK), not the season-computed self.cat_code.
-            dfp = dfp[dfp["Lineitem sku"].str.contains(cat, case=False, na=False)]
+            # Exact color first: a substring match would also take other colorways
+            # ("PURE SNOW" -> "MIRAGE/PURE SNOW", "BLACK" -> "BLACK HEATHERED").
+            dfp = style_rows[style_rows["Color"].map(_norm) == _norm(c)]
+            if dfp.empty:
+                dfp = style_rows[style_rows["Color"].str.contains(c, case=False, na=False, regex=False)]
+                if not dfp.empty:
+                    print(f"⚠️  UPC list has no exact color '{c}' for {self.style}; using {sorted(set(dfp['Color']))}")
+            # The UPC list often holds several codes for one style/color (sample vs
+            # production, older seasons). Best: SKUs that start with this color's
+            # full master-data CODE ('K57Y2W738-…'), current season first.
+            sku = dfp["Lineitem sku"].astype(str).str.strip().str.upper()
+            md = self._master_data_wo_color()
+            md_c = md[md[_md_col(md, "COLOR")].map(_norm) == _norm(c)]
+            exact = dfp.iloc[0:0]
+            for code in dict.fromkeys(str(x).strip().upper() for x in (md_c if not md_c.empty else md)[_md_col(md, "CODE")]):
+                exact = dfp[sku.str.startswith(code + "-")]
+                if not exact.empty:
+                    break
+            # Else filter by the master-data K##/PK## prefix (source of truth for
+            # K vs PK), not the season-computed self.cat_code. SKU must START with
+            # it: 'K57' is also inside every 'PK57…' SKU.
+            if exact.empty:
+                exact = dfp[sku.str.startswith(cat.upper())]
+            if exact.empty and not dfp.empty:
+                exact = dfp[sku.str.contains(cat.upper(), regex=False)]
+                if not exact.empty:
+                    print(f"⚠️  No {cat} SKU in the UPC list for {self.style} / {c}; using {exact['Lineitem sku'].iloc[0]}")
+            dfp = exact
 
             if self.sample == True:
                 if dfp.empty:
@@ -452,24 +502,36 @@ class ProductInfo:
 
         Full price = PB ADJUSTED FULL PRICE, else <season> IM FULL PRICE.
         Sale price = PB ADJUSTED SALE PRICE, else <season> IM SALE PRICE.
-        Cells that aren't a number (N/A, "sell directly as SALE", …) are skipped.
+        Cells that aren't a number (N/A, #REF!, "sell directly as SALE", …) are
+        skipped. When the style/color has several rows, current-season rows are
+        read first and a warning is printed if the rows disagree.
         """
         df = self._style_rows()
         if df.empty:
             print(f"⚠️  No master data row for {self.style} — no price.")
 
+        def column(name):
+            for n, contains in ((name, False), (name.split(" ", 1)[-1], True)):
+                try:                         # exact first ("F26 IM FULL PRICE"),
+                    return _md_col(df, n, contains=contains)
+                except KeyError:             # then any "… IM FULL PRICE"
+                    continue
+            return None
+
         def first_price(*names):
             for name in names:
-                try:
-                    col = _md_col(df, name, contains=True)
-                except KeyError:
-                    continue
-                if not df.empty and _number(df[col].iloc[0]):
-                    return df[col].iloc[0].strip()
+                col = column(name)
+                values = [v.strip() for v in df[col]] if col else []
+                prices = [v for v in values if _number(v)]
+                if prices:
+                    if len({_number(v) for v in prices}) > 1:
+                        print(f"⚠️  {self.style} / {self.color}: rows disagree on {name} "
+                              f"({', '.join(prices)}) — using {prices[0]}")
+                    return prices[0]
             return ""
 
-        full_price = first_price("PB ADJUSTED FULL PRICE", "IM FULL PRICE")
-        sale_price = first_price("PB ADJUSTED SALE PRICE", "IM SALE PRICE")
+        full_price = first_price("PB ADJUSTED FULL PRICE", f"{self.season_code} IM FULL PRICE")
+        sale_price = first_price("PB ADJUSTED SALE PRICE", f"{self.season_code} IM SALE PRICE")
 
         if self.sale == False:
             sale_price = full_price
