@@ -136,17 +136,17 @@ The primary sheet. Multiple tabs, all read by the pipeline.
 
 ### 2.3 Master Data Sheet (`MASTER_DATA_ID`)
 
-- **Used by:** `ProductInfo.get_metachart` (size chart HTML → `custom.size_chart_metafield`), `ProductInfo.get_price` (cascading price), `ProductInfo.get_tags` (XL + printed flags)
-- **Worksheet name** = `self.season_code` (e.g. `"S26"` for `"26 Spring"`, `"F26"` for `"26 Fall"`)
-- **Header rows:** 10, 11, 12 (forward-filled and joined as `"H1 | H2 | H3"`)
-- **Required columns** (consulted, not exhaustive):
-  - `FROM IM | DESCRIPTION`, `FROM IM | COLOR` — filter keys (substring)
-  - `DEV | XL | (Y/N)` — toggles whether the size chart includes X/L and removes the `FILTERBY-X/L, L/XL, X/L,` tag chunk when `N`
-  - `WEB | PRINTED | (Y/N)` — `Y` appends `hand printed, printed,` to tags
-  - `… | UPDATED SIZE | … | Width` / `… | Length` per size — populate the size chart (with `ORIGINAL SIZE | …` as fallback)
-  - Price columns: `IM PRICE`, `LATEST FULL PRICE`, `PB ADJUSTED FULL PRICE`, `LATEST SALE PRICE`, `PB ADJUSTED SALE PRICE`
+- **Used by:** `ProductInfo.get_metachart` (size chart HTML → `custom.size_chart_metafield`), `ProductInfo.get_price`, `ProductInfo.get_tags` (XL filter tags), `get_cat_code` / `get_im_path` (`CODE`)
+- **Worksheet name** = `self.season_code` (e.g. `"F26"` for `"26 Fall"`, `"S27"` for `"27 Spring"`)
+- **Layout (revamped Dec 2026):** row 1 = merged group headers, row 2 = column names, data from row 3. The column-name row is found automatically (the first row holding both `DESCRIPTION` and `COLOR`), so inserting rows above it is fine. Columns become `"<group> | <name>"`, e.g. `FROM IM | DESCRIPTION`, `X/S - (2-4) | WIDTH CM`, and are looked up by `<name>`.
+- **Columns read:**
+  - `CODE`, `DESCRIPTION`, `COLOR`: filter keys (exact match, case-insensitive). If the color isn't there, the style's other color rows are used.
+  - `PB ADJUSTED FULL PRICE` → fallback `<season> IM FULL PRICE`; `PB ADJUSTED SALE PRICE` → fallback `<season> IM SALE PRICE`. Cells that aren't a number (`N/A`, `sell directly as SALE`, …) are skipped.
+  - Per-size groups `X/S - (2-4)`, `S/M - (6-8)`, `M/L - (10-12)`, `X/L - 14-16)` → `WIDTH CM`, `LENGTH CM`. A blank cell falls back to the same style's other color rows.
+- **XL:** there is no XL (Y/N) column anymore. A style has X/L when any of its rows has an X/L measurement. With no measurements at all it defaults to X/L (warning printed). No X/L → size chart has 3 rows and the `FILTERBY-X/L, L/XL, X/L,` tags are removed.
+- **No longer read:** `PRINTED` (the `printed` tags come from the style name in `tags_generator`), `ARMHOLE`, `UPDATED/ORIGINAL SIZE`, `LATEST FULL/SALE PRICE`.
 - The size chart **always renders the master-data sizes**, not the filtered keep-sizes, by design.
-- ⚠️ A missing `(DESCRIPTION, COLOR)` row crashes `get_metachart` / `get_price` at `.iloc[0]` (caught by the outer try/except, but the product won't be built).
+- ⚠️ A style with no row at all crashes `get_metachart` (caught by the outer try/except, but the product won't be built). A missing price prints `PRICE NOT FOUND`.
 
 ### 2.4 Master Grid of Return (`RETURN_ID`)
 
@@ -260,7 +260,7 @@ For one row (Master Grid or a `main.py` entry) to produce a clean result, **ever
 | Sample qty | `style` substring, `color` substring | `PPA_SHEET_ID` → `NE SAMPLE STOCK` | Empty → `0` (scalar) |
 | Barcode by SKU | Exact normalized SKU | `SKU_UPC_ID` → `PRODUCTION UPC LIST` | Missing → barcode = `""` |
 | Default SKU + barcode (unfix/sample/o4) | Style+Color filter | `SKU_UPC_ID` → `PRODUCTION`/`SAMPLE UPC LIST` | Missing → variant gets empty SKU/barcode |
-| Size chart + XL/printed + prices | `FROM IM \| DESCRIPTION` substring, `FROM IM \| COLOR` substring | `MASTER_DATA_ID` → `<season_code>` tab | Empty → crashes at `.iloc[0]` |
+| Size chart + XL + prices | `DESCRIPTION` + `COLOR` exact (style-only fallback) | `MASTER_DATA_ID` → `<season_code>` tab | Empty → crashes at `.iloc[0]` |
 | Generic color | Per-`/`-separated color piece | `PPA_SHEET_ID` → `Color list` | Missing → GPT proposes + writes back |
 | Weight | STYLE + (first-row) WS TAG COLOR + size code | IM Master xlsx (Collection path) | Missing/unsynced → weights fall back to `0` |
 | Images | Filename substring (abbreviated; raw retry), needs `ID` | `PPA_SHEET_ID` → `Links storage` | Missing/blank `ID` → empty images, warning printed |

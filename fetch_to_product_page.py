@@ -12,8 +12,102 @@ sheet = setup.sheet
 import requests
 headers = setup.HEADERS
 """
-This is for fetching all the information needed for a style 
+This is for fetching all the information needed for a style
 """
+
+# ---------------------------------------------------------------------------
+# MASTER DATA SHEET (MASTER_DATA_ID, one tab per season: "F26", "S27", …)
+#
+# Layout since the Dec 2026 revamp:
+#   row 1  group headers, merged (only the first cell of a group is filled):
+#          FROM IM, PRICE, X/S - (2-4), S/M - (6-8), M/L - (10-12), X/L - 14-16), …
+#   row 2  column names: CODE, DESCRIPTION, COLOR, F26 IM FULL PRICE, WIDTH CM, …
+#   row 3+ one row per style/color
+# Columns are named "<group> | <name>", e.g. "FROM IM | DESCRIPTION",
+# "X/S - (2-4) | WIDTH CM". Look them up by name with _md_col(), not by group.
+# ---------------------------------------------------------------------------
+MD_SIZE_ORDER = ["X/S", "S/M", "M/L", "X/L"]
+MD_SIZE_RANGE = {"X/S": "2-4", "S/M": "6-8", "M/L": "10-12", "X/L": "14-16"}
+_MD_TABLE_CACHE = {}
+
+
+def _clean_header(text):
+    return " ".join(str(text).split())   # drops the "\n" and double spaces in header cells
+
+
+def _number(value):
+    """A positive number from a sheet cell ("$146", "54.5", "1,200"), else None.
+    Placeholders like "N/A", "-", "sell directly as SALE" give None."""
+    try:
+        n = float(str(value).replace("$", "").replace(",", "").strip())
+    except ValueError:
+        return None
+    return n if n > 0 else None
+
+
+def _master_table(season_code):
+    """The whole season tab as a DataFrame (read once per run)."""
+    if season_code in _MD_TABLE_CACHE:
+        return _MD_TABLE_CACHE[season_code]
+
+    values = setup._get_sheet_values(
+        sheet_id=os.getenv("MASTER_DATA_ID"),
+        worksheet_name=season_code,
+        use_all_values=True,
+    )
+    # The column-name row is the one holding DESCRIPTION and COLOR (row 2 today);
+    # the group row sits right above it.
+    for h, row in enumerate(values[:20]):
+        names = {_clean_header(c).upper() for c in row}
+        if "DESCRIPTION" in names and "COLOR" in names:
+            break
+    else:
+        raise ValueError(f"Master data tab '{season_code}': no header row with DESCRIPTION and COLOR")
+
+    width = max(len(r) for r in values)
+    pad = lambda r: list(r) + [""] * (width - len(r))
+    group_row = pad(values[h - 1]) if h > 0 else [""] * width
+
+    columns, keep, group = [], [], ""
+    for i, (g, n) in enumerate(zip(group_row, pad(values[h]))):
+        g, n = _clean_header(g), _clean_header(n)
+        if g:
+            group = g                       # merged group header: carry it right
+        if not n:
+            continue                        # spacer column
+        name = f"{group} | {n}" if group else n
+        base, k = name, 2
+        while name in columns:              # keep names unique
+            name, k = f"{base} ({k})", k + 1
+        columns.append(name)
+        keep.append(i)
+
+    rows = [[str(pad(r)[i]).strip() for i in keep] for r in values[h + 1:]]
+    df = pd.DataFrame(rows, columns=columns)
+    df = df[df[_md_col(df, "DESCRIPTION")] != ""].reset_index(drop=True)
+    _MD_TABLE_CACHE[season_code] = df
+    return df
+
+
+def _md_col(df, name, contains=False):
+    """Column whose name (the part after the group) is `name`, or contains it."""
+    for col in df.columns:
+        leaf = col.rsplit(" | ", 1)[-1].upper()
+        if (name.upper() in leaf) if contains else (leaf == name.upper()):
+            return col
+    raise KeyError(f"Master data has no column {'containing ' if contains else ''}'{name}'")
+
+
+def _md_size_cols(df):
+    """{"X/S": {"WIDTH CM": col, "LENGTH CM": col}, …} from the per-size groups."""
+    out = {}
+    for col in df.columns:
+        group, _, leaf = col.rpartition(" | ")
+        size = group.split(" - ")[0].strip()
+        if size in MD_SIZE_ORDER and leaf.upper() in ("WIDTH CM", "LENGTH CM"):
+            out.setdefault(size, {})[leaf.upper()] = col
+    return out
+
 
 class ProductInfo:
     def __init__(self,style, colors,season,sample , sale, sas):
@@ -65,98 +159,45 @@ class ProductInfo:
         return title_page, sale_title_page, sale_desc, thread_comp
 
     def _master_data(self):
-        values_md = setup._get_sheet_values(
-            sheet_id=os.getenv("MASTER_DATA_ID"),
-            worksheet_name=self.season_code,
-            use_all_values=True,
-        )
-
-        def forward_fill(row):
-            filled = []
-            last = ""
-            for cell in row:
-                cell = cell.strip()
-                if cell:
-                    last = cell
-                filled.append(last)
-
-            return filled
-
-        header_level_1 = forward_fill(values_md[9])
-        header_level_2 = forward_fill(values_md[10])
-        header_level_3 = forward_fill(values_md[11])
-        rows = values_md[12:]
-        combined_headers = []
-        
-        for h1, h2, h3 in zip(header_level_1, header_level_2, header_level_3):
-
-            parts = []
-
-            if h1.strip():
-                parts.append(h1.strip())
-            if h2.strip():
-                parts.append(h2.strip())
-            if h3.strip():
-                parts.append(h3.strip())
-
-            combined_name = " | ".join(parts)
-            combined_headers.append(combined_name)
-
-        df_md = pd.DataFrame(rows, columns=combined_headers)
-        
-        df_md = df_md[(df_md["FROM IM | DESCRIPTION"].str.casefold() == self.style.casefold()) &
-                (df_md["FROM IM | COLOR"].str.casefold() == self.color.casefold())]
-
-        return df_md
+        """Master-data rows for this style + color (exact, case-insensitive)."""
+        df = _master_table(self.season_code)
+        desc, color = _md_col(df, "DESCRIPTION"), _md_col(df, "COLOR")
+        return df[(df[desc].str.casefold() == self.style.strip().casefold()) &
+                  (df[color].str.casefold() == self.color.strip().casefold())]
 
     def _master_data_wo_color(self):
-        values_md = setup._get_sheet_values(
-            sheet_id=os.getenv("MASTER_DATA_ID"),
-            worksheet_name=self.season_code,
-            use_all_values=True,
-        )
+        """Master-data rows for this style, any color."""
+        df = _master_table(self.season_code)
+        desc = _md_col(df, "DESCRIPTION")
+        return df[df[desc].str.casefold() == self.style.strip().casefold()]
 
-        def forward_fill(row):
-            filled = []
-            last = ""
-            for cell in row:
-                cell = cell.strip()
-                if cell:
-                    last = cell
-                filled.append(last)
+    def _style_rows(self):
+        """This color's master-data row(s); falls back to the style's other colors
+        (code, prices and measurements are per style, so any color row will do)."""
+        df = self._master_data()
+        if df.empty:
+            print("no matching style and color found in master data, trying to find with style only")
+            df = self._master_data_wo_color()
+        return df
 
-            return filled
-
-        header_level_1 = forward_fill(values_md[9])
-        header_level_2 = forward_fill(values_md[10])
-        header_level_3 = forward_fill(values_md[11])
-        rows = values_md[12:]
-        combined_headers = []
-        
-        for h1, h2, h3 in zip(header_level_1, header_level_2, header_level_3):
-
-            parts = []
-
-            if h1.strip():
-                parts.append(h1.strip())
-            if h2.strip():
-                parts.append(h2.strip())
-            if h3.strip():
-                parts.append(h3.strip())
-
-            combined_name = " | ".join(parts)
-            combined_headers.append(combined_name)
-
-        df_md = pd.DataFrame(rows, columns=combined_headers)
-        
-        df_md = df_md[df_md["FROM IM | DESCRIPTION"].str.casefold() == self.style.casefold()]
-        
-        return df_md
-
+    def _has_xl(self):
+        """The master data has no XL (Y/N) flag anymore: a style has X/L when any of
+        its rows has an X/L measurement. If the style has no measurements at all we
+        can't tell, so keep the old default (X/L included)."""
+        df = self._master_data_wo_color()
+        sizes = _md_size_cols(df)
+        def measured(size):
+            return any(_number(v) for col in sizes.get(size, {}).values() for v in df[col])
+        if measured("X/L"):
+            return True
+        if any(measured(s) for s in MD_SIZE_ORDER):
+            return False
+        print(f"⚠️  No measurements in master data for {self.style} — assuming it has X/L.")
+        return True
 
     def get_im_path(self):
-        df_md = self._master_data()
-        code = str(df_md['FROM IM | CODE'].iloc[0]).strip()
+        df_md = self._style_rows()
+        code = str(df_md[_md_col(df_md, "CODE")].iloc[0]).strip()
 
         # CODE looks like 'K57CPE3W615' / 'PK57…' — the season number is exactly the
         # 2 digits right after the K/PK prefix; the rest is the style code.
@@ -262,8 +303,8 @@ class ProductInfo:
         Source of truth for K-vs-PK and the season number — used to filter the
         UPC list, instead of the season-computed self.cat_code + sas flag.
         """
-        df_md = self._master_data()
-        code = str(df_md['FROM IM | CODE'].iloc[0]).strip()
+        df_md = self._style_rows()
+        code = str(df_md[_md_col(df_md, "CODE")].iloc[0]).strip()
         if code.startswith('PK'):
             return code[:4]   # 'PK' + 2 digits
         elif code.startswith('K'):
@@ -346,115 +387,46 @@ class ProductInfo:
         return generic_colors
 
     def get_metachart(self):
-        df = self._master_data()
-        if df.empty:
-            print("no matching style and color found in master data, trying to find with style only")
-            df = self._master_data_wo_color()
-            if df.empty:
-                raise ValueError(
-                    f"No master data row for style='{self.style}' (season='{self.season_code}'), even without color filter — can't build product."
-                )
-        row = df.iloc[0]
-
-        width_updated_cols = [
-            col for col in df.columns
-            if "UPDATED SIZE" in col and "Width" in col
-        ]
-
-        width_original_cols = [
-            col for col in df.columns
-            if "ORIGINAL SIZE" in col and "Width" in col
-        ]
-
-        length_updated_cols = [
-            col for col in df.columns
-            if "UPDATED SIZE" in col and "Length" in col
-        ]
-
-        length_original_cols = [
-            col for col in df.columns
-            if "ORIGINAL SIZE" in col and "Length" in col
-        ]
-
-        if df["DEV | XL | (Y/N)"].iloc[0]=="Y":
-            XL = True
-            size_order = ["X/S", "S/M", "M/L", "X/L"]
-        elif df["DEV | XL | (Y/N)"].iloc[0]=="N":
-            XL = False
-            size_order = ["X/S", "S/M", "M/L"]
-        else: 
-            XL = True
-            size_order = ["X/S", "S/M", "M/L", "X/L"]
-
-        def sort_by_size(cols):
-            valid_cols = []
-
-            for col in cols:
-                size_name = col.split(" | ")[0].split(" - ")[0]
-                if size_name in size_order:
-                    valid_cols.append(col)
-
-            return sorted(
-                valid_cols,
-                key=lambda x: size_order.index(
-                    x.split(" | ")[0].split(" - ")[0]
-                )
+        df_color = self._master_data()
+        df_style = self._master_data_wo_color()
+        if df_style.empty:
+            raise ValueError(
+                f"No master data row for style='{self.style}' (season='{self.season_code}'), even without color filter — can't build product."
             )
-        width_updated_cols = sort_by_size(width_updated_cols)
-        width_original_cols = sort_by_size(width_original_cols)
-        length_updated_cols = sort_by_size(length_updated_cols)
-        length_original_cols = sort_by_size(length_original_cols)
+        if df_color.empty:
+            print("no matching style and color found in master data, using the style's other colors for measurements")
 
-        size_data = []
+        size_order = MD_SIZE_ORDER if self._has_xl() else MD_SIZE_ORDER[:3]
+        size_cols = _md_size_cols(df_style)
 
-        for wu, wo, lu, lo in zip(
-            width_updated_cols,
-            width_original_cols,
-            length_updated_cols,
-            length_original_cols
-        ):
+        # Measurements are per style: take this color's row first, then fall back
+        # to the style's other color rows when a cell is blank.
+        rows = [r for _, r in df_color.iterrows()] + [r for _, r in df_style.iterrows()]
 
-            updated_width = str(row[wu]).strip()
-            original_width = str(row[wo]).strip()
+        def measure(size, kind):                 # kind = "WIDTH CM" / "LENGTH CM"
+            col = size_cols.get(size, {}).get(kind)
+            if col:
+                for r in rows:
+                    n = _number(r[col])
+                    if n:
+                        return f"{n:.2f}"
+            return "-"
 
-            updated_length = str(row[lu]).strip()
-            original_length = str(row[lo]).strip()
+        size_data = [(measure(s, "WIDTH CM"), measure(s, "LENGTH CM")) for s in size_order]
+        print(size_data)
+        if "-" in size_data[0]:
+            print("one or more size(s) chart is/are empty")
 
-            # Width fallback
-            if updated_width:
-                width = updated_width
-            elif original_width:
-                width = original_width
-            else:
-                width = "-"
-
-            # Length fallback
-            if updated_length:
-                length = updated_length
-            elif original_length:
-                length = original_length
-            else:
-                length = "-"
-
-            size_data.append((width, length))
-
-        formatted_size_data = []
-
-        for width, length in size_data:
-            if width != "-":
-                width = f"{float(width):.2f}"
-            if length != "-":
-                length = f"{float(length):.2f}"
-            formatted_size_data.append((width, length))
-
-        size_data = formatted_size_data
-
-        if XL ==True: 
-            print(size_data)
-            (a, b), (c, d), (e, f), (g, h) = size_data
-            if a=="-" or b=="-":
-                print("one or more size(s) chart is/are empty")
-            metafield = f"""
+        size_rows = "\n".join(
+            f"""<tr>
+<td class="size-isi">{size}</td>
+<td class="size-isi">{MD_SIZE_RANGE[size]}</td>
+<td class="size-isi">{width}</td>
+<td class="size-isi">{length}</td>
+</tr>"""
+            for size, (width, length) in zip(size_order, size_data)
+        )
+        metafield = f"""
 <p>See our <a href="/pages/sizing-chart%20" target="_blank">Measuring Guide</a> for how to measure properly.</p>
 <p>Measurements are in Centimeters.</p>
 <table class="size" style="text-align: center;">
@@ -468,115 +440,46 @@ class ProductInfo:
 </thead>
 <tbody>
 <!-- MULAI EDIT SIZE DARI SINI YAA -->
-<tr>
-<td class="size-isi">X/S</td>
-<td class="size-isi">2-4</td>
-<td class="size-isi">{a}</td>
-<td class="size-isi">{b}</td>
-</tr>
-<tr>
-<td class="size-isi">S/M</td>
-<td class="size-isi">6-8</td>
-<td class="size-isi">{c}</td>
-<td class="size-isi">{d}</td>
-</tr>
-<tr>
-<td class="size-isi">M/L</td>
-<td class="size-isi">10-12</td>
-<td class="size-isi">{e}</td>
-<td class="size-isi">{f}</td>
-</tr>
-<tr>
-<td class="size-isi">X/L</td>
-<td class="size-isi">14-16</td>
-<td class="size-isi">{g}</td>
-<td class="size-isi">{h}</td>
-</tr>
+{size_rows}
 <!-- MULAI EDIT SIZE SAMPAI SINI YAA -->
 </tbody>
 </table>
         """
-
-
-        elif XL == False:
-            print(size_data)
-            (a, b), (c, d), (e, f) = size_data
-            if a=="-" or b=="-":
-                print("one or more size(s) chart is/are empty")
-            metafield = f"""
-<p>See our <a href="/pages/sizing-chart%20" target="_blank">Measuring Guide</a> for how to measure properly.</p>
-<p>Measurements are in Centimeters.</p>
-<table class="size" style="text-align: center;">
-<colgroup> <col style="width: 60px;"> <col style="width: 60px;"> <col style="width: auto;"> <col style="width: auto;"> </colgroup>
-<thead>
-<tr>
-<th class="size-head" colspan="2" style="text-align: center;">SIZE</th>
-<th class="size-width">CHEST WIDTH (CM)</th>
-<th class="size-width">LENGTH (CM)</th>
-</tr>
-</thead>
-<tbody>
-<!-- MULAI EDIT SIZE DARI SINI YAA -->
-<tr>
-<td class="size-isi">X/S</td>
-<td class="size-isi">2-4</td>
-<td class="size-isi">{a}</td>
-<td class="size-isi">{b}</td>
-</tr>
-<tr>
-<td class="size-isi">S/M</td>
-<td class="size-isi">6-8</td>
-<td class="size-isi">{c}</td>
-<td class="size-isi">{d}</td>
-</tr>
-<tr>
-<td class="size-isi">M/L</td>
-<td class="size-isi">10-12</td>
-<td class="size-isi">{e}</td>
-<td class="size-isi">{f}</td>
-</tr>
-<!-- MULAI EDIT SIZE SAMPAI SINI YAA -->
-</tbody>
-</table>
-        """  
-        # print("success extract all available information")
         return metafield, size_order
-    
+
     def get_price(self):
-        df = self._master_data()
+        """(compare-at price, price).
+
+        Full price = PB ADJUSTED FULL PRICE, else <season> IM FULL PRICE.
+        Sale price = PB ADJUSTED SALE PRICE, else <season> IM SALE PRICE.
+        Cells that aren't a number (N/A, "sell directly as SALE", …) are skipped.
+        """
+        df = self._style_rows()
         if df.empty:
-            print("no matching style and color found in master data, trying to find with style only")
-            df = self._master_data_wo_color()
+            print(f"⚠️  No master data row for {self.style} — no price.")
 
-        def _first_value(pattern):
-            if df.empty:
-                return ""
-            idx = df.columns.str.contains(pattern).argmax()
-            return df.iat[0, idx]
+        def first_price(*names):
+            for name in names:
+                try:
+                    col = _md_col(df, name, contains=True)
+                except KeyError:
+                    continue
+                if not df.empty and _number(df[col].iloc[0]):
+                    return df[col].iloc[0].strip()
+            return ""
 
-        IM_price = _first_value("IM PRICE")
-        latest_full_price = _first_value("LATEST FULL PRICE")
-        full_price = _first_value("PB ADJUSTED FULL PRICE")
-        latest_sale_price = _first_value("LATEST SALE PRICE")
-        sale_price = _first_value("PB ADJUSTED SALE PRICE")
-
-        if sale_price == "" or "N/A" in str(sale_price) or sale_price=="NO NEED FOR NOW":
-            sale_price = latest_sale_price
-            if sale_price == "" or "N/A" in str(sale_price) or sale_price=="NO NEED FOR NOW":
-                sale_price = ""
-
-        if full_price == "" or "N/A" in str(full_price) or full_price=="NO NEED FOR NOW":
-            full_price = latest_full_price
-            if full_price == "" or "N/A" in str(full_price) or full_price=="NO NEED FOR NOW":
-                full_price = IM_price  
+        full_price = first_price("PB ADJUSTED FULL PRICE", "IM FULL PRICE")
+        sale_price = first_price("PB ADJUSTED SALE PRICE", "IM SALE PRICE")
 
         if self.sale == False:
             sale_price = full_price
-            full_price =""
-            
-        price = sale_price
+            full_price = ""
 
-        return full_price,price
+        price = sale_price
+        if not price:
+            print(f"⚠️  PRICE NOT FOUND for {self.style} / {self.color} — set it manually in Shopify.")
+
+        return full_price, price
 
     def get_SEL(self):
         #------------------ sale details
@@ -650,39 +553,12 @@ class ProductInfo:
             else:
                 tags +="no-returns, Stock, Sale, Off, Garage, Discount, Disc, Additional Stock, additional discontinue items, final-sale, "
 
-        df_ssi = self._master_data()
-        if df_ssi.empty:
-            print("no matching style and color found in master data, trying to find with style only")
-            df_ssi = self._master_data_wo_color()
-
-        if not df_ssi.empty:
-            if df_ssi["DEV | XL | (Y/N)"].iloc[0]=="N":
-                tags = tags.replace("FILTERBY-X/L, L/XL, X/L, ","")
-
-            if df_ssi["WEB | PRINTED | (Y/N)"].iloc[0] == "Y":
-                tags += "hand printed, printed, "
-
-
-            def _armhole(df, level):            # level = "UPDATED" or "ORIGINAL"
-                for c in df.columns:
-                    cu = str(c).upper()
-                    if level in cu and "ARMHOLE" in cu:
-                        v = df[c].iloc[0]
-                        if pd.isna(v):
-                            return ""
-                        v = str(v).strip()
-                        # '-' / 'N/A' are sheet placeholders meaning "no value"
-                        return "" if v.upper() in ("", "-", "N/A", "NA") else v
-                return ""                        # column missing -> treat as empty
-
-            updated  = _armhole(df_ssi, "UPDATED")
-            original = _armhole(df_ssi, "ORIGINAL")
-            tag = (updated if updated else original).lower()
-            if tag:                              # only tag when there is a real value
-                tags += f"{tag}, "
-            
-        else:
-            print("no matching style found in master data, skipping XL/printed tag adjustments")
+        # "printed" tags come from the style name (tags_generator). The revamped
+        # master data has no PRINTED / XL / ARMHOLE columns anymore.
+        if self._master_data_wo_color().empty:
+            print("no matching style found in master data, skipping XL tag adjustment")
+        elif not self._has_xl():
+            tags = tags.replace("FILTERBY-X/L, L/XL, X/L, ","")
 
         generic_color = self.get_generic_color()[0].title()
 
