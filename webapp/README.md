@@ -47,7 +47,7 @@ and/or [.streamlit/config.toml](.streamlit/config.toml).
 
 ## Notes / TODO
 
-- **Auth**: none yet — add a login gate (and/or Nginx basic-auth) before exposing it.
+- **Auth**: shared password from `PPA_APP_PASSWORD` (no default). On the server it lives in `docker-compose.override.yml` (not in git); locally, put it in `Setup/.env`. Change it: edit the override, then `docker compose up -d web`. See `webapp/auth.py`.
 - **Smart dropdowns**: Style/Color are free-text for now; a follow-up can populate
   them from the master-data sheet to prevent exact-match typos.
 - **VM**: set `IM_COLLECTION_BASE=/var/ppa/im_cache/Collection`; the Build run then

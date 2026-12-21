@@ -25,3 +25,6 @@ venv/
 .vscode/
 *.ipynb
 
+
+# server-only secrets (app login password)
+docker-compose.override.yml
